@@ -1,0 +1,58 @@
+{
+  "version": 1,
+  "domains": [
+    {
+      "id": "kaoyan",
+      "name": "考研报考与招生",
+      "source": "kaoyan",
+      "categories": [
+        {
+          "id": "kaoyan_process",
+          "name": "报考流程与政策",
+          "topics": [
+            {"id": "kaoyan_timeline", "name": "考研流程与时间线", "examples": ["考研报名流程", "初试和复试时间"]},
+            {"id": "national_line", "name": "国家线与分数线政策", "examples": ["国家线是什么", "国家线如何划定"]},
+            {"id": "reexamination_adjustment", "name": "复试与调剂", "examples": ["复试流程", "调剂条件和流程"]}
+          ]
+        }
+      ]
+    },
+    {
+      "id": "cs",
+      "name": "计算机考研",
+      "source": "cs",
+      "categories": [
+        {
+          "id": "cs_major_exam",
+          "name": "专业与考试科目",
+          "topics": [
+            {"id": "cs_major_code", "name": "专业代码与学位类型", "examples": ["计算机技术专业代码", "学硕和专硕区别"]},
+            {"id": "cs_exam_subject", "name": "计算机专业课与 408", "examples": ["408 考什么", "自命题和 408 的区别"]}
+          ]
+        },
+        {
+          "id": "cs_school_selection",
+          "name": "院校选择与专业分析",
+          "topics": [
+            {"id": "cs_school_analysis", "name": "院校与专业方向分析", "examples": ["如何选择计算机考研院校", "计算机专业研究方向"]}
+          ]
+        }
+      ]
+    },
+    {
+      "id": "employment",
+      "name": "就业与职业发展",
+      "source": "employment",
+      "categories": [
+        {
+          "id": "employment_career",
+          "name": "就业方向与岗位",
+          "topics": [
+            {"id": "career_direction", "name": "考研就业方向", "examples": ["研究生就业方向", "读研对求职的作用"]},
+            {"id": "career_roles", "name": "职业岗位与招聘", "examples": ["算法工程师岗位要求", "招聘流程和岗位技能"]}
+          ]
+        }
+      ]
+    }
+  ]
+}

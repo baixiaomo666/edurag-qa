@@ -41,6 +41,7 @@ class MySQLClient:
             return
         # SQL 串行锁：pymysql 单连接非线程安全
         self._db_lock = threading.RLock()
+        self._summary_storage_available = True
         # 题库表名走配置，避免硬编码
         self.qa_table = config.MYSQL_QA_TABLE
         try:
@@ -140,7 +141,7 @@ class MySQLClient:
                     SELECT question, answer
                     FROM conversations
                     WHERE session_id = %s
-                    ORDER BY timestamp DESC
+                    ORDER BY timestamp DESC, id DESC
                     LIMIT %s
                 """, (session_id, 5))
                 rows = self.cursor.fetchall()
@@ -150,8 +151,34 @@ class MySQLClient:
             logger.error(f"获取对话历史失败: {e}")
             return []
 
+    def fetch_session_summary(self, session_id: str) -> str:
+        """读取早期对话摘要；migration 未应用时停用摘要并继续服务。"""
+        if not self._summary_storage_available:
+            return ""
+        try:
+            with self._db_lock:
+                self.cursor.execute(
+                    "SELECT summary_text FROM conversation_summaries WHERE session_id = %s",
+                    (session_id,),
+                )
+                row = self.cursor.fetchone()
+            return (row[0] or "") if row else ""
+        except pymysql.MySQLError as e:
+            if e.args and e.args[0] == 1146:
+                self._summary_storage_available = False
+                logger.warning("conversation_summaries 表不存在；请应用 SQL migration")
+                return ""
+            logger.error("获取对话摘要失败: %s", e)
+            return ""
+
+    @property
+    def summary_storage_available(self) -> bool:
+        return self._summary_storage_available
+
     # 新增对话并保留最近 5 轮
-    def update_session_history(self, session_id: str, question: str, answer: str) -> list:
+    def update_session_history(
+        self, session_id: str, question: str, answer: str, summary: str | None = None
+    ) -> list:
         """更新会话历史到MySQL，保留最近5轮对话"""
         try:
             with self._db_lock:
@@ -161,6 +188,21 @@ class MySQLClient:
                     VALUES (%s, %s, %s, NOW())
                 """, (session_id, question, answer))
 
+                if summary is not None and self._summary_storage_available:
+                    try:
+                        self.cursor.execute("""
+                            INSERT INTO conversation_summaries (session_id, summary_text, updated_at)
+                            VALUES (%s, %s, NOW())
+                            ON DUPLICATE KEY UPDATE
+                                summary_text = VALUES(summary_text), updated_at = NOW()
+                        """, (session_id, summary[:200]))
+                    except pymysql.MySQLError as summary_error:
+                        if summary_error.args and summary_error.args[0] == 1146:
+                            self._summary_storage_available = False
+                            logger.warning("conversation_summaries 表不存在；本轮仅保存最近 5 轮")
+                        else:
+                            raise
+
                 # 2. 删除超出5轮的旧记录（子查询过滤）
                 self.cursor.execute("""
                     DELETE FROM conversations
@@ -169,7 +211,7 @@ class MySQLClient:
                             SELECT id
                             FROM conversations
                             WHERE session_id = %s
-                            ORDER BY timestamp DESC
+                            ORDER BY timestamp DESC, id DESC
                             LIMIT %s
                         ) AS sub
                     )
@@ -191,6 +233,17 @@ class MySQLClient:
                     DELETE FROM conversations
                     WHERE session_id = %s
                 """, (session_id,))
+                if self._summary_storage_available:
+                    try:
+                        self.cursor.execute(
+                            "DELETE FROM conversation_summaries WHERE session_id = %s",
+                            (session_id,),
+                        )
+                    except pymysql.MySQLError as summary_error:
+                        if summary_error.args and summary_error.args[0] == 1146:
+                            self._summary_storage_available = False
+                        else:
+                            raise
                 self.connection.commit()
             logger.info(f"会话 {session_id} 历史已清除")
             return True
@@ -207,6 +260,14 @@ class MySQLClient:
                 self.cursor.execute("""
                     DELETE FROM conversations
                 """)
+                if self._summary_storage_available:
+                    try:
+                        self.cursor.execute("DELETE FROM conversation_summaries")
+                    except pymysql.MySQLError as summary_error:
+                        if summary_error.args and summary_error.args[0] == 1146:
+                            self._summary_storage_available = False
+                        else:
+                            raise
                 self.connection.commit()
             logger.info("所有会话历史已清除")
             return True

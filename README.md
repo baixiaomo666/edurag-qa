@@ -1,6 +1,6 @@
 # EduRAG · 考研就业智能问答系统
 
-> 基于 **FastAPI + Milvus** 的「FAQ + RAG 双引擎」校园咨询问答系统：高频问题毫秒级直出，专业问题走混合检索 → 精排 → 流式生成，内置 RAGAS 评测闭环。
+> 基于 **FastAPI + LangGraph + Milvus** 的校园咨询问答系统：FAQ、RAG、意图路由、工具调用和会话记忆由 StateGraph 统一编排，并内置 RAGAS 评测闭环。
 
 [![Python](https://img.shields.io/badge/Python-3.10%2B-blue)](https://www.python.org/)
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.115-009688)](https://fastapi.tiangolo.com/)
@@ -10,6 +10,8 @@
 ---
 
 ## 效果速览
+
+下列数字来自 LangGraph 主链切换前的历史评测，只代表旧版本基线；新主链尚未重新评测。
 
 | 指标 | 数值 | 口径 |
 |---|---|---|
@@ -34,33 +36,38 @@
 所以这里做的是**分层降级**，而不是把所有问题都塞给大模型：
 
 1. **高频问题不该进 RAG**。80% 的咨询是那 100 个问题反复问，用 BM25 + 缓存直出，成本接近 0；
-2. **低频专业问题才值得检索**。进 RAG 前先用 BERT 分类，通用知识（"考研是什么"）直接交给大模型，只有专业咨询才触发向量检索；
+2. **按意图进入合适路径**。意图树先匹配考研、计算机和就业主题，未匹配时回退 BERT；通用问题跳过检索，专业咨询才进入向量链路；
 3. **一旦检索，就要控制上下文成本**。子块检索、父块生成，把上下文从 1786 字压到 516 字，token 成本降 71% 而召回几乎不掉。
 
 ---
 
 ## 架构
 
-![系统整体流程](docs/system_flow.png)
+![当前系统完整流程](docs/system_flow_langgraph.png)
+
+![LangGraph StateGraph 节点流转](qa_graph_langgraph.png)
 
 文字版链路：
 
 ```mermaid
 flowchart TD
-    U["用户提问"] --> WS["FastAPI WebSocket"]
-    WS --> FAQ{"FAQ 层<br/>BM25 + Redis 缓存"}
-    FAQ -->|"置信度 ≥ 0.68 且实体一致"| A1["返回标准答案"]
-    FAQ -->|"未命中 / 低置信 / 实体冲突"| CLS["BERT 意图分类"]
-    CLS -->|"通用知识"| LLM["DeepSeek 流式生成"]
-    CLS -->|"专业咨询"| RET["检索策略选择"]
-    RET --> VS["Milvus 混合检索<br/>BGE-M3 稠密 + 稀疏"]
-    VS --> DEDUP["父块回溯去重"]
-    DEDUP --> RR["bge-reranker-large 精排"]
-    RR --> PROMPT["上下文拼接（父块）"]
-    PROMPT --> LLM
-    LLM --> STREAM["流式返回"]
-    STREAM --> DB[("MySQL 会话历史<br/>最近 5 轮")]
+    START([START]) --> MEM["load_memory<br/>摘要 + 最近 5 轮"] --> ROUTE{"route_request"}
+    ROUTE -->|问候| FIXED["fixed_answer"] --> SAVE["save<br/>会话及摘要写回"]
+    ROUTE -->|分数线请求| AGENT["tool_agent"]
+    ROUTE -->|其他问题| FAQ["faq_search<br/>BM25 + Redis + MySQL"] --> FAQ_ROUTE{"route_faq"}
+    FAQ_ROUTE -->|命中| FAQ_ANS["faq_answer"] --> SAVE
+    FAQ_ROUTE -->|未命中，需 RAG| CLASSIFY["classify<br/>意图树 / BERT 回退"]
+    FAQ_ROUTE -->|无需 RAG| NO_ANS["no_answer"] --> SAVE
+    CLASSIFY -->|高歧义| CLARIFY["clarification"] --> SAVE
+    CLASSIFY -->|通用知识| AGENT
+    CLASSIFY -->|专业咨询| REWRITE["rewrite"] --> RETRIEVE["retrieve<br/>全局 / 定向 / 并行可配置"]
+    RETRIEVE --> CONTEXT["format_context<br/>证据分组与格式化"] --> AGENT
+    AGENT -->|tool_calls| TOOL["ToolNode: query_score_line"] --> TOOL_ANS["tool_final_answer"] --> SAVE
+    AGENT -->|普通回答或补充参数| SAVE
+    SAVE --> END([END])
 ```
+
+请求编排由 [LangGraph 主链](rag_qa/core/qa_graph.py)执行；FAQ、RAG、工具调用和会话写回都在同一张图里。查询改写、置信度多通道路由和分类驱动的学科/年份过滤默认启用，均可在 `config.ini` 中单独关闭用于消融。
 
 ---
 
@@ -70,7 +77,7 @@ flowchart TD
 
 线上问答分三层，前一层能回答就不进下一层：
 
-- **第 0 层｜问候语正则**（4 条）：`你好` / `你是谁` / `在吗` / `干嘛呢` 直接返回固定问候，连 BM25 都不走；
+- **第 0 层｜图内问候路由**（4 组）：`你好` / `你是谁` / `在吗` / `干嘛呢` 在 LangGraph 内返回固定问候；
 - **第 1 层｜FAQ 直出**：BM25 在 MySQL 题库 `jpkb` 中召回，Softmax 归一化后过**四道闸门**，全部通过才返回标准答案（约 400–600 ms）：
   1. **零词项重叠短路** —— 查询与命中题没有任何共同词，直接判不命中；
   2. **置信度 ≥ 0.68** —— 阈值不拍脑袋：在 100 条题库上标定，负样本最大置信度 0.673，取 0.68 保证负样本零误命中，正样本命中率 98%；
@@ -78,7 +85,7 @@ flowchart TD
   4. **实体校验** —— 校名、年份须与命中题一致。
 
   任一不通过即降级。第 3、4 道闸门拦住了 4 个「同模板不同学校」的误命中（4/4），100 条正常样本零误杀；
-- **第 2 层｜RAG 生成**：先由 BERT 分类器判断「通用知识 / 专业咨询」——通用知识直接交大模型（省一次完整 RAG 检索），专业咨询才进检索链路。
+- **第 2 层｜RAG 生成**：意图树优先分类并绑定现有 `kaoyan` / `cs` / `employment` 数据源；意图不匹配或失败时回退 BERT。通用知识跳过检索，专业问题走改写与检索。
 
 ### 2. 父子分层分块
 
@@ -137,6 +144,7 @@ pip install -r requirements.txt
 ```bash
 cp config.example.ini config.ini
 # 编辑 config.ini：填 MySQL / Redis / DeepSeek API Key
+# 在配置的 MySQL 数据库执行 mysql_qa/migrations/001_create_conversation_summaries.sql
 ```
 
 ### 3. 准备数据
@@ -164,15 +172,18 @@ uvicorn app:app --host 0.0.0.0 --port 8080 --reload
 
 ```
 ├── app.py                     # FastAPI 入口：REST + WebSocket 流式问答
-├── faq_milvus.py              # 双引擎调度：FAQ 命中判断 → 降级 RAG
+├── faq_milvus.py              # LangGraph 主链入口与异步流式适配
+├── tools_lib.py               # 分数线/招生人数 Tool
+├── rag_qa/core/qa_graph.py    # FAQ、意图、检索、工具、生成与记忆编排
 ├── config.example.ini         # 配置模板（config.ini 不进仓库）
 ├── base/                      # 配置加载、通用工具
 ├── mysql_qa/                  # MySQL 层：FAQ 题库、会话历史
+│   ├── migrations/            # 会话摘要表迁移
 │   ├── db/                    # 连接池与 DAO
 │   ├── retrieval/             # BM25 检索
 │   └── cache/                 # Redis 快照缓存
 ├── rag_qa/
-│   ├── core/                  # 文档处理：加载 → 分块 → 向量化 → 入库
+│   ├── core/                  # StateGraph、意图、改写、检索与文档处理
 │   ├── edu_document_loaders/  # 8 类格式加载器
 │   ├── edu_text_spliter/      # 父子分块
 │   ├── rag_assesment/         # RAGAS 评测
@@ -189,8 +200,10 @@ uvicorn app:app --host 0.0.0.0 --port 8080 --reload
 - [x] FAQ + RAG 双引擎链路
 - [x] 父子分块 + 混合检索 + 精排
 - [x] RAGAS 评测闭环
-- [ ] **LangGraph 图编排重构**：把 if-else 三级链路改为 StateGraph（router / faq / retrieval / generate / fallback）+ checkpointer 会话记忆 ← 进行中
-- [ ] **Function Calling 工具层**：课表 / 分数线 / 就业数据查询，由模型自主选工具
+- [x] **LangGraph 主链**：StateGraph 编排 FAQ、意图、检索、生成、工具与 MySQL 会话记忆
+- [x] **Function Calling 工具层**：分数线与招生人数工具经 ToolNode 接入
+- [x] 查询改写、多通道后处理、KB/GENERAL/TOOL 场景 Prompt
+- [x] 对话摘要 + 最近 5 轮历史；需要先应用 `mysql_qa/migrations/001_create_conversation_summaries.sql`
 - [ ] **Langfuse 可观测**：全链路 trace + Prompt 版本管理 + token 成本
 - [ ] **MCP Server**：把检索能力封装为标准 MCP 工具，供任意客户端调用
 

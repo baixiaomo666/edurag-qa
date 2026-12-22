@@ -6,17 +6,17 @@ from fastapi.staticfiles import StaticFiles
 from starlette.websockets import WebSocketDisconnect
 # 系统与工具
 import os
-import asyncio
 import json
 import uuid
 import time
-import re
+import hashlib
 from typing import Optional, List, Dict, Any
 # 业务层依赖
 from pydantic import BaseModel
 from faq_milvus import IntegratedQASystem
 from base.config import config
 from mysql_qa.db.mysql_client import MySQLClient
+from base.logger import logger
 
 
 # 应用实例化
@@ -35,32 +35,6 @@ app.add_middleware(
 qa_system = IntegratedQASystem()
 mysql_client = MySQLClient()
 
-GREETING_PATTERNS = [
-    {
-        "pattern": r"^(你好|您好|hi|hello)",
-        "response": "你好！我是考研就业智能助手，专注考研择校、专业方向与就业答疑，很高兴为你服务！"
-    },
-    {
-        "pattern": r"^(你是谁|您是谁|你叫什么|你的名字|who are you)",
-        "response": "我是考研就业智能助手，你的考研与就业咨询助手，致力于提供考研政策和就业方向相关的解答！"
-    },
-    {
-        "pattern": r"^(在吗|在不在|有人吗)",
-        "response": "我在！我是考研就业智能助手，随时为你解答考研与就业问题！"
-    },
-    {
-        "pattern": r"^(干嘛呢|你在干嘛|做什么)",
-        "response": "我正在待命，随时为你解答考研与就业相关的问题！有什么我可以帮你的？"
-    }
-]
-
-# 检查日常问候
-def check_greeting(query: str) -> Optional[str]:
-    query_text = query.strip()
-    for pattern_info in GREETING_PATTERNS:
-        if re.match(pattern_info["pattern"], query_text, re.IGNORECASE):
-            return pattern_info["response"]
-    return None
 # 创建新会话
 @app.post("/api/create_session")
 async def create_session():
@@ -135,6 +109,7 @@ async def websocket_endpoint(websocket: WebSocket):
             session_id = request_data.get("session_id", str(uuid.uuid4()))
             # 记录本轮问答起始时间，用于计算整体耗时
             start_time = time.time()
+            trace = {}
 
             # 参数校验：提问为空/全空格，返回错误并继续等待下一条消息
             if not query or not query.strip():
@@ -144,35 +119,12 @@ async def websocket_endpoint(websocket: WebSocket):
             # 向前端发送开始标记，告知前端准备接收流式回答
             await websocket.send_json({"type": "start", "session_id": session_id})
 
-            # ========== 分支1：问候语快捷匹配逻辑 ==========
-            # 校验用户输入是否为你好、在吗、你是谁等固定问候语
-            greeting_response = check_greeting(query)
-            if greeting_response:
-                # 将用户问题+AI固定问候回答存入MySQL会话历史表
-                mysql_client.update_session_history(session_id, query, greeting_response)
-                # 逐字符推送问候文本，模拟打字机输出效果
-                for char in greeting_response:
-                    await websocket.send_json({
-                        "type": "token",
-                        "token": char,
-                        "session_id": session_id
-                    })
-                # 全部字符推送完成，发送结束标识，附带总耗时
-                await websocket.send_json({
-                    "type": "end",
-                    "session_id": session_id,
-                    "is_complete": True,
-                    "processing_time": time.time() - start_time
-                })
-                # 本轮问候语已处理完毕，继续等待下一条消息
-                # 注意用 continue：原实现是 break，会跳出 while 并进入 finally 关闭整个 WebSocket 连接
-                continue
-
-            # ========== 分支2：正式RAG知识库问答业务逻辑 ==========
+            # 所有请求统一进入 LangGraph 主链。
             try:
-                # qa_system.query 是异步生成器，持续返回(文本分片, 是否输出完成)
-                # 必须用 async for：query 内部用 await asyncio.sleep 做流式节流，同步 for 无法消费
-                async for token, is_complete in qa_system.query(query, source_filter=source_filter, session_id=session_id):
+                # qa_system.query 从工作线程消费 LangGraph 的流式节点输出。
+                async for token, is_complete in qa_system.query(
+                    query, source_filter=source_filter, session_id=session_id, trace=trace
+                ):
                     # 推送单段回答分片给前端
                     await websocket.send_json({
                         "type": "token",
@@ -187,6 +139,31 @@ async def websocket_endpoint(websocket: WebSocket):
                             "is_complete": True,
                             "processing_time": time.time() - start_time
                         })
+                        # 仅记录运行指标与路由决策，避免将上下文、工具返回和答案写入日志。
+                        safe_trace = {
+                            key: trace[key] for key in (
+                                "layer", "classification", "query_rewrite", "retrieval",
+                                "scenario", "tool_called", "tool_clarification",
+                                "summary_updated", "error",
+                            ) if key in trace
+                        }
+                        rewrite_trace = safe_trace.get("query_rewrite")
+                        if isinstance(rewrite_trace, dict):
+                            safe_trace["query_rewrite"] = {
+                                key: rewrite_trace[key] for key in (
+                                    "used_fallback", "latency_ms", "sub_queries"
+                                ) if key in rewrite_trace
+                            }
+                            safe_trace["query_rewrite"]["sub_query_count"] = len(
+                                rewrite_trace.get("sub_queries", [])
+                            )
+                            safe_trace["query_rewrite"].pop("sub_queries", None)
+                        logger.info(
+                            "qa_request session_id=%s query_sha256=%s query_length=%d total_latency_ms=%.2f trace=%s",
+                            session_id, hashlib.sha256(query.encode("utf-8")).hexdigest(), len(query),
+                            (time.time() - start_time) * 1000,
+                            json.dumps(safe_trace, ensure_ascii=False, default=str),
+                        )
                         break
             # RAG检索/大模型生成过程中出现异常，向前端返回错误信息
             except Exception as query_error:

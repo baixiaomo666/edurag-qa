@@ -73,7 +73,7 @@ class VectorStore:
         """
         # ---------------------- 1. 初始化 BGE-M3 混合嵌入模型 ----------------------
         # 本地BGE-M3模型存放路径
-        bge_m3_model_path = r"D:\Program\Develop\bge-m3"
+        bge_m3_model_path = conf.BGE_M3_MODEL_PATH
 
         # 实例化混合向量模型，同时支持稠密向量、稀疏向量输出
         self.embedding = BGEM3EmbeddingFunction(model_name_or_path=bge_m3_model_path)
@@ -101,7 +101,7 @@ class VectorStore:
         self.create_collection()
          # ---------------------- 4. 初始化重排序模型 ----------------------
 
-        bge_reranker_path = r"D:\Program\Develop\bge-reranker-large"
+        bge_reranker_path = conf.BGE_RERANKER_MODEL_PATH
         self.reranker = CrossEncoder(bge_reranker_path)
         logger.info("BGE-Reranker 重排序模型初始化完成")
     def create_collection(self):
@@ -235,13 +235,20 @@ class VectorStore:
                 "parent_content": doc.metadata["parent_content"],
                 "source": doc.metadata.get("source", "unknown"),
                 "timestamp": doc.metadata.get("timestamp", "unknown"),
+                # effective_year 必须由数据维护/审核流程明确提供，不能用入库时间代替。
+                "effective_year": str(doc.metadata.get("effective_year", "")).strip(),
+                "doc_type": str(doc.metadata.get("doc_type", "unknown"))[:100],
+                "file_path": str(doc.metadata.get("file_path", ""))[:2048],
             })
         if data:
             # 使用 upsert 操作插入数据，覆盖重复 ID
             self.client.upsert(collection_name=conf.MILVUS_COLLECTION_NAME, data=data)
             logger.info(f"已插入或更新 {len(data)} 个文档")
 
-    def hybrid_search_with_reranker(self, query, k=None, source_filter=None):
+    def hybrid_search_with_reranker(
+        self, query, k=None, source_filter=None, effective_year=None,
+        use_reranker=None, top_n=None
+    ):
         """
         混合检索（稠密+稀疏）+ 加权融合 + BGE重排序 + 父块去重
         :param query: 用户问题
@@ -250,7 +257,8 @@ class VectorStore:
         :return: 重排后的候选列表；EXPERIMENT_CTX=child 时返回命中子块，否则返回父块全文
         """
         # ---- 实验开关：不设环境变量时，下面每个值都等于改动前的硬编码值 ----
-        use_reranker = _env_bool("EXPERIMENT_RERANKER", True)      # 原：无条件执行
+        if use_reranker is None:
+            use_reranker = _env_bool("EXPERIMENT_RERANKER", True)  # 原：无条件执行
         ctx_mode = os.environ.get("EXPERIMENT_CTX", "parent").strip().lower()  # 原：恒为父块
         dense_w = _env_num("DENSE_W", 0.7)                          # 原：WeightedRanker(0.7, 1.0)
         sparse_w = _env_num("SPARSE_W", 1.0)
@@ -270,7 +278,12 @@ class VectorStore:
             sparse_q[idx] = val
 
         # 2. 过滤条件
-        filter_expr = f"source == '{source_filter}'" if source_filter else ""
+        filters = []
+        if source_filter:
+            filters.append(f'source == "{str(source_filter).replace(chr(34), chr(92) + chr(34))}"')
+        if effective_year:
+            filters.append(f'effective_year == "{str(effective_year).replace(chr(34), chr(92) + chr(34))}"')
+        filter_expr = " and ".join(filters)
 
         # 3. 构造检索请求
         dense_req = AnnSearchRequest(
@@ -298,11 +311,16 @@ class VectorStore:
             reqs=[dense_req, sparse_req],
             ranker=ranker,
             limit=k,
-            output_fields=["text", "parent_id", "parent_content", "source", "timestamp"]
+            timeout=conf.MILVUS_SEARCH_TIMEOUT_SECONDS,
+            output_fields=["id", "text", "parent_id", "parent_content", "source", "timestamp",
+                           "effective_year", "doc_type", "file_path"]
         )[0]
 
         # 5. 转为 Document
-        chunks = [self.__doc_from_hit(hit["entity"]) for hit in results]
+        chunks = [
+            self.__doc_from_hit(hit["entity"], hit.get("distance"))
+            for hit in results
+        ]
 
         # 6. 组装候选：
         #    父块模式 —— 从命中子块回溯去重出父块全文（送完整上下文）
@@ -322,18 +340,37 @@ class VectorStore:
             candidates = [doc for score, doc in sorted_docs]
 
         # 返回候选集
-        return candidates[:exp_m]
+        return candidates[:(top_n if top_n is not None else exp_m)]
 
-    def __doc_from_hit(self, entity):
+    def __doc_from_hit(self, entity, search_score=None):
         """Milvus 结果转为 Document 对象"""
         return Document(
             page_content=entity.get("text"),
             metadata={
+                "id": entity.get("id"),
                 "parent_id": entity.get("parent_id"),
                 "parent_content": entity.get("parent_content"),
                 "source": entity.get("source"),
-                "timestamp": entity.get("timestamp")
+                "timestamp": entity.get("timestamp"),
+                "effective_year": entity.get("effective_year"),
+                "doc_type": entity.get("doc_type"),
+                "file_path": entity.get("file_path"),
+                "search_score": search_score,
             }
+        )
+
+    def search_global(self, query, **kwargs):
+        """全库通道；不附加学科或年份条件。"""
+        kwargs.pop("source_filter", None)
+        kwargs.pop("effective_year", None)
+        return self.hybrid_search_with_reranker(query=query, **kwargs)
+
+    def search_directed(self, query, source, effective_year=None, **kwargs):
+        """学科定向通道；年份过滤仅在明确传入有效年份时生效。"""
+        if not source:
+            raise ValueError("定向检索必须提供学科 source")
+        return self.hybrid_search_with_reranker(
+            query=query, source_filter=source, effective_year=effective_year, **kwargs
         )
 
     def __get_unique_parent_docs(self, chunks):
@@ -345,7 +382,10 @@ class VectorStore:
             if content and content not in seen:
                 seen.add(content)
                 unique_docs.append(
-                    Document(page_content=content, metadata=chunk.metadata)
+                    Document(
+                        page_content=content,
+                        metadata={**chunk.metadata, "id": chunk.metadata.get("parent_id")},
+                    )
                 )
         return unique_docs
 

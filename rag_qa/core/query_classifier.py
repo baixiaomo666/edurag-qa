@@ -14,8 +14,10 @@ import json
 import os
 
 import torch
+from torch.nn.functional import softmax
 from transformers import BertTokenizer, BertForSequenceClassification
 from base.logger import logger
+from base.config import config
 
 
 # 类别修正表：由 _review_qa_class.py 审查生成，随题库一同维护
@@ -30,7 +32,7 @@ class QueryClassifier:
 
     def __init__(self):
         # BERT模型目录
-        model_dir = r"D:\Program\Develop\bert_query_classifier"
+        model_dir = config.BERT_CLASSIFIER_MODEL_PATH
         # BERT预训练自带 tokenizer（字粒度）
         self.tokenizer = BertTokenizer.from_pretrained(model_dir)
         # BERT问题分类模型
@@ -61,13 +63,20 @@ class QueryClassifier:
         :param query: 用户问题字符串
         :return: "通用知识" / "专业咨询"
         """
+        return self.predict_with_confidence(query)["category"]
+
+    def predict_with_confidence(self, query: str):
+        """返回分类、最大类别概率与判定来源；类别结果与旧接口保持一致。
+
+        概率是模型 softmax 输出，尚未做校准，不应未经业务评测直接当成可靠概率。
+        """
         if not query or not isinstance(query, str):
-            return "通用知识"
+            return {"category": "通用知识", "confidence": 0.0, "source": "invalid_input"}
 
         # 第一层：已审查题目直接返回确定性判定
         hit = self._overrides.get(query.strip())
         if hit:
-            return hit
+            return {"category": hit, "confidence": 1.0, "source": "reviewed_override"}
 
         # 第二层：未收录问题回退 BERT 泛化判定
         try:
@@ -84,14 +93,20 @@ class QueryClassifier:
                 # logits拿到分类原始分数
                 # argmax取得分最高类别下标
                 # item() 张量转为普通整数
-                prediction = torch.argmax(self.bert_model(**encodings).logits, dim=1).item()
+                probabilities = softmax(self.bert_model(**encodings).logits, dim=1)[0]
+                prediction = torch.argmax(probabilities).item()
+                confidence = float(probabilities[prediction].item())
 
             # 映射业务标签：1=专业咨询，0=通用知识
-            return "专业咨询" if prediction == 1 else "通用知识"
+            return {
+                "category": "专业咨询" if prediction == 1 else "通用知识",
+                "confidence": confidence,
+                "source": "bert",
+            }
 
         except Exception as e:
             logger.error(f"问题分类预测失败: {e}")
-            return "通用知识"
+            return {"category": "通用知识", "confidence": 0.0, "source": "fallback"}
 
 
 if __name__ == '__main__':

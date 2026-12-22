@@ -1,4 +1,6 @@
 import os
+import json
+import re
 from datetime import datetime
 from langchain_community.document_loaders import TextLoader
 
@@ -36,6 +38,14 @@ def load_documents_from_directory(directory_path):
     """
     # 存储所有加载完成的文档
     documents = []
+    # 可审核元数据清单：以相对文档路径为键。缺省时年份为空，不推断。
+    manifest_path = os.path.join(directory_path, "document_metadata.json")
+    manifest = {}
+    if os.path.isfile(manifest_path):
+        with open(manifest_path, "r", encoding="utf-8") as metadata_file:
+            manifest = json.load(metadata_file)
+        if not isinstance(manifest, dict):
+            raise ValueError("document_metadata.json 顶层必须是对象")
     # 获取支持的文件后缀集合
     supported_extensions = document_loaders.keys()
 
@@ -71,11 +81,22 @@ def load_documents_from_directory(directory_path):
                         # 加载文档内容
                         loaded_docs = loader.load()
 
+                        relative_path = os.path.relpath(file_path, directory_path).replace("\\", "/")
+                        file_metadata = manifest.get(relative_path, {})
+                        if not isinstance(file_metadata, dict):
+                            raise ValueError(f"元数据必须是对象: {relative_path}")
+                        effective_year = file_metadata.get("effective_year")
+                        if effective_year not in (None, "") and not re.fullmatch(r"20\d{2}", str(effective_year)):
+                            raise ValueError(f"effective_year 必须为四位 20xx 年: {relative_path}")
+
                         # 为每个文档统一添加元数据（用于后续检索溯源）
                         for doc in loaded_docs:
                             doc.metadata["source"] = source_subject  # 学科来源
                             doc.metadata["file_path"] = file_path  # 文件路径
                             doc.metadata["timestamp"] = datetime.now().isoformat()  # 入库时间
+                            # 类型可由文件格式可靠确定；有效年份只能由数据源显式提供。
+                            doc.metadata["doc_type"] = os.path.splitext(file_path)[1].lower().lstrip(".") or "unknown"
+                            doc.metadata["effective_year"] = str(effective_year) if effective_year else ""
 
                         # 合并到总文档列表
                         documents.extend(loaded_docs)

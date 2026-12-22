@@ -8,6 +8,79 @@ from langchain_core.prompts import PromptTemplate
 # 定义 RAGPrompts 类，用于管理所有 Prompt 模板
 class RAGPrompts:
 
+    @staticmethod
+    def rewrite_prompt():
+        """查询改写与拆分；约束模型不得补充用户未表达的业务条件。"""
+        return PromptTemplate(
+            template="""你是检索查询改写器。只为知识库检索改写用户问题，不回答问题。
+
+要求：
+1. 删除礼貌语和纯格式要求，保留问题的实际含义。
+2. 原样保留校名、专业名、机构名、代码、年份、地域、身份等实体和限制条件。
+3. 不得添加原问题没有的条件、事实或假设。无法确定时保持原文。
+4. 只有问题明确包含多个可独立回答的事项时才拆分；比较两个概念的区别不拆分。
+5. 指代词仅能根据给定历史还原；历史不足时保持原指代。
+6. 返回单个 JSON 对象，不带 Markdown 代码围栏，字段为 rewrite (string) 和 sub_questions (string array)。
+
+历史对话：
+{history}
+
+用户原问题：
+{question}
+""",
+            input_variables=["history", "question"],
+        )
+
+    @staticmethod
+    def intent_classification_prompt():
+        return """你是 EduRAG 查询意图分类器。只根据给出的意图目录进行匹配，不回答用户问题。
+输出严格 JSON 数组，格式为 [{{"id":"叶子ID","score":0.0,"reason":"简短理由"}}]，按分数从高到低，最多 3 项。
+分数范围为 0 到 1；没有合适意图时返回空数组。不要根据常识猜院校、专业或年份。
+
+意图目录：
+{intent_tree}
+
+用户问题：
+{question}
+"""
+
+    @staticmethod
+    def summarize_prompt():
+        return """请将以下较早的对话压缩成一段不超过 200 个汉字的会话摘要。
+保留用户明确给出的目标、背景、学校/专业/年份等实体和未解决事项；不补充事实。
+若信息重复，合并表达。只返回摘要正文。
+
+已有摘要：
+{summary}
+
+待合并的对话：
+{turns}
+"""
+
+    @staticmethod
+    def tool_agent_system_prompt(phone: str) -> str:
+        return f"""你是考研就业咨询助手。用户明确询问具体学校、专业和年份的复试分数线或招生人数时，必须调用 query_score_line 工具。
+只允许依据工具结果回答数值；工具没有返回结果时明确说未查到，不得按记忆补数值。
+调用工具缺少学校、专业或年份时，先向用户询问缺少的信息，不要猜测或默认最新年份。
+其它问题不要调用工具。不要编造来源。信息不足时可提示联系人工客服：{phone}。"""
+
+    @staticmethod
+    def tool_answer_prompt():
+        return """你是一个严谨的考研咨询助手。只能依据工具查询结果回答用户问题。
+不要补充工具结果未包含的分数、人数或来源；工具未查到时清楚说明未查到。
+
+对话历史：
+{history}
+
+用户问题：
+{question}
+
+工具查询结果：
+{tool_result}
+
+回答：
+"""
+
     # ====================== 基础 RAG 问答（有历史） ======================
     # C2 组实验开关 EXPERIMENT_PROMPT：
     #   v1（默认）= 原模板，明确允许"基于上下文和你的知识回答"
